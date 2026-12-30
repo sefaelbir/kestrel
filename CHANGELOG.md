@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SSH tunnel support for PostgreSQL, MySQL / MariaDB, SQL Server, and Redis: configure a bastion per connection with password, private key (with optional stored passphrase), or SSH agent authentication. Unknown host keys are confirmed on first use with their algorithm and SHA-256 fingerprint before being saved to Kestrel's managed `known_hosts`, and changed or revoked keys are refused. The connection dialog validates tunnel settings and tests connections with unsaved tunnel credentials, and the explorer marks tunneled connections with an `SSH` badge.
 - Redis and MongoDB: connect without a password. Redis profiles can use no `AUTH` password, and MongoDB profiles connect unauthenticated when the username is empty. Editing a profile can clear a previously saved password from the keyring.
 
+### Fixed
+
+- macOS: tools installed with Homebrew, Docker Desktop, Rancher Desktop, MacPorts, krew, or the Google Cloud SDK are found when Kestrel is opened from the Dock. This covers `kubectl` in the embedded Kubernetes terminal and kubeconfig credential plugins such as `aws` and `kubelogin`.
+
 ## [0.2.1] - 2026-12-28
 
 ### Added

@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kestrel_core::search_path::executable_search_path;
 use kestrel_core::{CoreResult, ShellContext};
 
 use crate::session_dir::{CONFIG_FILE, LEASE_FILE, SessionDir, SessionLease, remove_session_dir};
@@ -125,20 +126,34 @@ pub(crate) fn find_in_path(name: &str, path_var: Option<&OsStr>) -> Option<PathB
             continue;
         }
         let candidate = dir.join(name);
-        // symlink_metadata sees Windows Store app execution aliases without following them.
-        if fs::symlink_metadata(&candidate).is_ok() {
+        if is_executable(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
-/// Finds an executable on `PATH` (absolute entries only), never in the current directory.
-pub fn find_executable(name: &str) -> Option<PathBuf> {
-    find_in_path(name, std::env::var_os("PATH").as_deref())
+/// Uninstalled apps can leave dangling links behind, so the target is checked.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Finds `kubectl` on `PATH` without falling back to the current directory.
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    // symlink_metadata sees Windows Store app execution aliases without following them.
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Finds an executable on the [`executable_search_path`] (absolute entries only), never in the
+/// current directory.
+pub fn find_executable(name: &str) -> Option<PathBuf> {
+    find_in_path(name, executable_search_path().as_deref())
+}
+
+/// Finds `kubectl` like [`find_executable`], without falling back to the current directory.
 pub fn find_kubectl() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -424,6 +439,13 @@ fn prepare_shell_for_session(
     // environment as well as the startup script fails closed (the session kubeconfig) even if a
     // user rc file execs another shell or PowerShell Constrained Language Mode blocks the script.
     let mut env = vec![("KUBECONFIG".to_string(), config_str.clone())];
+    // Terminal.app sets up its own `PATH`; an embedded shell only has the one of the app.
+    if cfg!(target_os = "macos")
+        && mode == ShellMode::Embedded
+        && let Some(path) = executable_search_path().and_then(|path| path.into_string().ok())
+    {
+        env.push(("PATH".to_string(), path));
+    }
 
     match kind {
         ShellKind::PowerShell => {
@@ -548,6 +570,15 @@ mod tests {
         }
     }
 
+    fn write_tool(path: &Path) {
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     fn unique_root() -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -620,7 +651,7 @@ mod tests {
     fn path_lookup_uses_absolute_path_entries_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("kubectl");
-        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        write_tool(&exe);
 
         let path = std::env::join_paths([dir.path()]).unwrap();
         let found = find_in_path("kubectl", Some(path.as_os_str())).expect("found");
@@ -632,6 +663,58 @@ mod tests {
 
         let missing = std::env::join_paths([dir.path()]).unwrap();
         assert!(find_in_path("definitely-not-here", Some(missing.as_os_str())).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn path_lookup_skips_entries_that_cannot_run() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = ["directory", "plain", "dangling", "link", "last"].map(|name| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        let [directory, plain, dangling, link, last] = &dirs;
+        fs::create_dir(directory.join("kubectl")).unwrap();
+        fs::write(plain.join("kubectl"), b"text").unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), dangling.join("kubectl")).unwrap();
+        write_tool(&last.join("kubectl"));
+        std::os::unix::fs::symlink(last.join("kubectl"), link.join("kubectl")).unwrap();
+
+        let path = std::env::join_paths(&dirs).unwrap();
+        assert_eq!(
+            find_in_path("kubectl", Some(&path)),
+            Some(link.join("kubectl"))
+        );
+        let broken = std::env::join_paths([directory, plain, dangling]).unwrap();
+        assert_eq!(find_in_path("kubectl", Some(&broken)), None);
+    }
+
+    #[test]
+    fn only_embedded_macos_shells_get_a_search_path() {
+        let root = unique_root();
+        let context = sample_context();
+        for program in ["/bin/bash", "/bin/zsh", "/usr/bin/fish"].map(Path::new) {
+            for mode in [ShellMode::Embedded, ShellMode::External] {
+                let mut prepared =
+                    prepare_shell_in(&root, "conn", &context, Some(program), mode).expect("shell");
+                let paths: Vec<_> = prepared
+                    .spec
+                    .env
+                    .iter()
+                    .filter(|(key, _)| key == "PATH")
+                    .map(|(_, value)| value.clone())
+                    .collect();
+                if cfg!(target_os = "macos") && mode == ShellMode::Embedded {
+                    assert_eq!(paths.len(), 1);
+                    assert!(paths[0].contains("/opt/homebrew/bin"), "{}", paths[0]);
+                } else {
+                    assert!(paths.is_empty(), "{paths:?}");
+                }
+                prepared.cleanup();
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

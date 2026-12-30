@@ -8,11 +8,14 @@
 //!   token resolved from the [`SecretStore`]. Plaintext is rejected: a bearer token must never be
 //!   sent over an unencrypted connection.
 
+use std::collections::HashMap;
+
+use kestrel_core::search_path::executable_search_path;
 use kestrel_core::{
     AuthMethod, ConnectionProfile, CoreError, CoreResult, SecretKey, SecretStore, ServiceKind,
     TlsMode,
 };
-use kube::config::{KubeConfigOptions, Kubeconfig};
+use kube::config::{AuthInfo, KubeConfigOptions, Kubeconfig};
 
 /// Context name used by the synthetic kubeconfig built for [`AuthMethod::ApiToken`].
 pub(crate) const TOKEN_CONTEXT: &str = "kestrel";
@@ -68,7 +71,7 @@ pub async fn build_config(
         AuthMethod::Kubeconfig { path, context } => {
             let kubeconfig = read_kubeconfig(path.as_deref())?;
             let namespace = context_namespace(&kubeconfig, context);
-            let config = kube::Config::from_custom_kubeconfig(
+            let mut config = kube::Config::from_custom_kubeconfig(
                 kubeconfig,
                 &KubeConfigOptions {
                     context: Some(context.clone()),
@@ -77,6 +80,12 @@ pub async fn build_config(
             )
             .await
             .map_err(|err| CoreError::Connection(format!("failed to load kubeconfig: {err}")))?;
+            if cfg!(target_os = "macos")
+                && let Some(path) =
+                    executable_search_path().and_then(|path| path.into_string().ok())
+            {
+                set_exec_path(&mut config.auth_info, &path);
+            }
             (config, namespace)
         }
         AuthMethod::ApiToken { secret_key, .. } => {
@@ -107,6 +116,25 @@ pub async fn build_config(
 
     let default_namespace = resolve_namespace(profile, context_namespace.as_deref());
     Ok((config, default_namespace))
+}
+
+/// Lets exec credential plugins such as `aws` or `kubelogin` be found in `path`.
+///
+/// A `PATH` set in the kubeconfig is kept.
+fn set_exec_path(auth_info: &mut AuthInfo, path: &str) {
+    let Some(exec) = auth_info.exec.as_mut() else {
+        return;
+    };
+    let env = exec.env.get_or_insert_default();
+    let is_path = |entry: &HashMap<String, String>| {
+        entry.get("name").is_some_and(|name| name == "PATH") && entry.contains_key("value")
+    };
+    if !env.iter().any(is_path) {
+        env.push(HashMap::from([
+            ("name".to_string(), "PATH".to_string()),
+            ("value".to_string(), path.to_string()),
+        ]));
+    }
 }
 
 /// Lists the context names available in a kubeconfig file.
@@ -293,6 +321,8 @@ fn normalize_server(host: &str) -> CoreResult<String> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    #[cfg(unix)]
+    use std::path::Path;
 
     use kestrel_core::{Environment, InMemorySecretStore, SecretKey};
     use tempfile::NamedTempFile;
@@ -395,6 +425,84 @@ current-context: dev-ctx
             "team-a",
             "kube config must inherit the context namespace"
         );
+    }
+
+    fn exec_env(auth_info: &AuthInfo) -> Vec<(String, String)> {
+        let env = auth_info.exec.as_ref().and_then(|exec| exec.env.as_ref());
+        env.into_iter()
+            .flatten()
+            .map(|entry| (entry["name"].clone(), entry["value"].clone()))
+            .collect()
+    }
+
+    fn exec_auth(env: serde_json::Value) -> AuthInfo {
+        serde_json::from_value(serde_json::json!({
+            "exec": { "apiVersion": "client.authentication.k8s.io/v1", "command": "aws", "env": env }
+        }))
+        .expect("auth info")
+    }
+
+    #[test]
+    fn exec_plugins_get_a_search_path_unless_they_set_one() {
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+
+        let mut auth = exec_auth(serde_json::Value::Null);
+        set_exec_path(&mut auth, "/tools");
+        set_exec_path(&mut auth, "/other");
+        assert_eq!(exec_env(&auth), [pair("PATH", "/tools")]);
+
+        let mut auth = exec_auth(serde_json::json!([{ "name": "AWS_PROFILE", "value": "dev" }]));
+        set_exec_path(&mut auth, "/tools");
+        assert_eq!(
+            exec_env(&auth),
+            [pair("AWS_PROFILE", "dev"), pair("PATH", "/tools")]
+        );
+
+        for own in ["/own", ""] {
+            let mut auth = exec_auth(serde_json::json!([{ "name": "PATH", "value": own }]));
+            set_exec_path(&mut auth, "/tools");
+            assert_eq!(exec_env(&auth), [pair("PATH", own)]);
+        }
+
+        let mut auth = AuthInfo::default();
+        set_exec_path(&mut auth, "/tools");
+        assert!(auth.exec.is_none());
+    }
+
+    /// Runs a plugin that needs a second tool, both found only through the added directory.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn exec_plugins_are_found_through_the_added_search_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tools = tempfile::tempdir().expect("tempdir");
+        let write_tool = |name: &str, body: &str| {
+            let path = tools.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write tool");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make executable");
+        };
+        write_tool("kestrel-test-token", "printf dummy");
+        write_tool(
+            "kestrel-test-plugin",
+            r#"token=$(kestrel-test-token) || exit 1
+printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"%s"}}' "$token""#,
+        );
+        let plugin = "exec:\n        apiVersion: client.authentication.k8s.io/v1\n        \
+                      command: kestrel-test-plugin\n        interactiveMode: Never";
+        let file = temp_kubeconfig(&KUBECONFIG.replace("token: kubeconfig-token", plugin));
+        let profile = kubeconfig_profile(file.path().to_str().unwrap(), "dev-ctx");
+        let secrets = InMemorySecretStore::new();
+
+        let (config, _) = build_config(&profile, &secrets).await.expect("config");
+        assert!(kube::Client::try_from(config.clone()).is_err());
+
+        let mut config = config;
+        config.auth_info.exec.as_mut().expect("exec").env = None;
+        let path = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin"), tools.path()])
+            .expect("search path");
+        set_exec_path(&mut config.auth_info, path.to_str().expect("UTF-8 path"));
+        kube::Client::try_from(config).expect("the plugin must be found");
     }
 
     #[tokio::test]
