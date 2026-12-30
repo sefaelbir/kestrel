@@ -190,6 +190,10 @@ pub struct TabularResult {
     pub truncated: bool,
     /// Inline-editability metadata for this result set.
     pub editability: Editability,
+    /// Schema of table names without one when the query ran.
+    ///
+    /// `None` when the provider does not report it or cannot tell which table was read.
+    pub default_schema: Option<String>,
 }
 
 impl TabularResult {
@@ -201,6 +205,7 @@ impl TabularResult {
             rows_affected: None,
             truncated: false,
             editability: Editability::Unknown,
+            default_schema: None,
         }
     }
 

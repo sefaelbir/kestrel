@@ -20,9 +20,9 @@ use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::sql_guard::{self, Dialect};
 use kestrel_core::{
     AuthMethod, CancellationToken, ColumnMeta, ConnectionProfile, ConnectionProvider, CoreError,
-    CoreResult, EditBatch, EditOutcome, Editability, ProviderFactory, QueryRequest, SecretStore,
-    ServiceKind, SqlProvider, TableRef, TabularResult, ensure_writable, quote_mysql_ident,
-    select_preview_dialect, validate_batch,
+    CoreResult, EditBatch, EditOutcome, Editability, ObjectDetails, ProviderFactory, QueryRequest,
+    SecretStore, ServiceKind, SqlProvider, TableRef, TabularResult, ensure_writable,
+    parse_object_name, quote_mysql_ident, select_preview_dialect, validate_batch,
 };
 use mysql_async::prelude::{FromValue, Queryable as _};
 use mysql_async::{Column, Conn, Error, Row, Value};
@@ -34,12 +34,19 @@ use crate::conn::{self, ER_QUERY_INTERRUPTED, ER_UNSUPPORTED_PS, map_mysql_error
 use crate::decode::{column_meta, decode_row};
 use crate::edit::{self, CatalogColumn, CatalogTable, EDIT_META_TIMEOUT, SessionSettings};
 use crate::metadata;
+use crate::object_info::{self, Header, IndexPart};
 
 /// Hard upper bound for requested row limits.
 pub const MAX_ROWS_LIMIT: usize = 100_000;
 
 /// Deadline for catalog and connectivity queries.
 const META_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Time the search for referencing tables gets.
+///
+/// Older servers open every table of the database for it. The catalog connection must be free again
+/// before [`EDIT_META_TIMEOUT`] ends for a result that is waiting for it.
+const REFERENCED_BY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Time a stopped query gets to return before its connection is given up.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -173,13 +180,15 @@ impl MySqlProvider {
     /// Finds out whether the result of `sql` can be edited inline.
     ///
     /// Fails only when the request is interrupted. The flag tells whether the console connection
-    /// is still usable.
+    /// is still usable. `default_schema` is only filled in when the catalog describes the
+    /// table that was read: a temporary table hides a regular one with the same name.
     async fn resolve_editability(
         &self,
         client: &mut Conn,
         sql: &str,
         columns: &[Column],
         session: Option<SessionSettings>,
+        default_schema: &mut Option<String>,
         mut interrupted: Pin<&mut impl Future<Output = CoreError>>,
     ) -> (CoreResult<Editability>, bool) {
         let refused = |reason: String| Ok(Editability::Unavailable(reason));
@@ -195,7 +204,12 @@ impl MySqlProvider {
         }
 
         // The checks below may drop the connection, which would roll an open transaction back.
-        if edit::in_transaction(client) != Some(false) {
+        let in_transaction = edit::in_transaction(client);
+        if in_transaction != Some(false) {
+            if in_transaction == Some(true) {
+                // Not checked, but otherwise nobody with autocommit off gets foreign key links.
+                *default_schema = session.known_database();
+            }
             let reason = "Commit or roll back the open transaction to edit results";
             return (refused(reason.to_string()), true);
         }
@@ -206,7 +220,7 @@ impl MySqlProvider {
             err = &mut interrupted => return (Err(err), false),
         };
         match checked {
-            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Ok(()))) => *default_schema = session.known_database(),
             Ok(Ok(Err(reason))) => return (refused(reason), true),
             Ok(Err(err)) => {
                 let usable = !err.is_fatal();
@@ -254,6 +268,77 @@ impl MySqlProvider {
             .await?;
         let key = self.meta_query(metadata::EDIT_KEY, params).await?;
         Ok((info, CatalogColumn::from_rows(&columns, &key)?))
+    }
+
+    /// Reads the details of one table or view; `None` when it does not exist.
+    async fn object_details(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> CoreResult<Option<ObjectDetails>> {
+        let params = vec![schema.into(), name.into()];
+        let rows = self.meta_query(metadata::OBJECT_HEADER, params).await?;
+        let Some(header) = Header::find(&rows, schema, name)? else {
+            return Ok(None);
+        };
+        let params: Vec<Value> = vec![header.schema.as_str().into(), header.name.as_str().into()];
+        let own_rows = async |sql: &str| {
+            let rows = self.meta_query(sql, params.clone()).await?;
+            header.own_rows(rows)
+        };
+
+        let mut index_parts = IndexPart::from_rows(&own_rows(metadata::OBJECT_INDEXES).await?)?;
+        if index_parts.iter().any(IndexPart::is_expression) {
+            let rows = own_rows(metadata::OBJECT_INDEX_EXPRESSIONS).await?;
+            IndexPart::add_expressions(&mut index_parts, &rows)?;
+        }
+        let columns = own_rows(metadata::OBJECT_COLUMNS).await?;
+        let foreign_keys = own_rows(metadata::OBJECT_FOREIGN_KEYS).await?;
+        let mut foreign_keys = object_info::foreign_keys(&foreign_keys)?;
+        if !foreign_keys.is_empty() && !self.sees_all_columns(&header).await? {
+            // A key without its last columns looks complete but leads to the wrong rows.
+            foreign_keys.clear();
+        }
+        let triggers = own_rows(metadata::OBJECT_TRIGGERS).await?;
+
+        let mut params = params.clone();
+        params.insert(0, header.schema.as_str().into());
+        let referenced_by = self.meta_query(metadata::OBJECT_REFERENCED_BY, params);
+        let referenced_by = match tokio::time::timeout(REFERENCED_BY_TIMEOUT, referenced_by).await {
+            Ok(rows) => header.referenced_by(&rows?)?,
+            Err(_) => {
+                tracing::warn!("the search for referencing tables took too long and was skipped");
+                Vec::new()
+            }
+        };
+
+        Ok(Some(ObjectDetails {
+            columns: header.columns(&columns, &index_parts)?,
+            indexes: object_info::group_indexes(&index_parts),
+            foreign_keys,
+            referenced_by,
+            triggers: object_info::triggers(&triggers)?,
+            row_estimate: header.row_estimate,
+            kind: header.kind.to_string(),
+            schema: header.schema,
+            name: header.name,
+        }))
+    }
+
+    /// Whether the account can read the whole table and not only some of its columns.
+    ///
+    /// The server shows the definition only to accounts with a privilege on the table itself.
+    async fn sees_all_columns(&self, header: &Header) -> CoreResult<bool> {
+        let sql = format!(
+            "SHOW CREATE TABLE {}.{}",
+            quote_mysql_ident(&header.schema),
+            quote_mysql_ident(&header.name)
+        );
+        match self.meta_query(&sql, Vec::new()).await {
+            Ok(_) => Ok(true),
+            Err(err @ (CoreError::Connection(_) | CoreError::Timeout)) => Err(err),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Resolves once the request has to stop, with the error to report.
@@ -367,6 +452,20 @@ impl SqlProvider for MySqlProvider {
             .collect()
     }
 
+    /// Describes `table` in the database of the connection, or `database.table`.
+    async fn describe_object(&self, name: &str) -> CoreResult<ObjectDetails> {
+        let parts = parse_object_name(name, Dialect::MySql).unwrap_or_default();
+        let (schema, table) = match parts.as_slice() {
+            [table] => (None, table),
+            [schema, table] => (Some(schema.as_str()), table),
+            _ => return Err(CoreError::Query(format!("Invalid object name: {name}"))),
+        };
+        tokio::time::timeout(META_TIMEOUT, self.object_details(schema, table))
+            .await
+            .map_err(|_| CoreError::Timeout)??
+            .ok_or_else(|| CoreError::Query(format!("Object not found: {name}")))
+    }
+
     async fn execute(&self, request: QueryRequest) -> CoreResult<TabularResult> {
         self.ensure_open()?;
         if request
@@ -452,6 +551,11 @@ impl SqlProvider for MySqlProvider {
 
         let outcome = match outcome {
             Ok((mut result, columns)) => {
+                if read_only {
+                    // Such a session cannot hold a temporary table.
+                    result.default_schema =
+                        session.as_ref().and_then(SessionSettings::known_database);
+                }
                 if request.resolve_edit_target && !read_only && reusable {
                     let (editability, usable) = self
                         .resolve_editability(
@@ -459,6 +563,7 @@ impl SqlProvider for MySqlProvider {
                             sql,
                             &columns,
                             session,
+                            &mut result.default_schema,
                             interrupted.as_mut(),
                         )
                         .await;
@@ -591,27 +696,33 @@ async fn run_statement(
 /// A smaller limit the user chose is kept. The values are compared here because MySQL 5.6
 /// evaluates `LEAST(@@sql_select_limit, n)` as 0, which would silently hide every row.
 ///
-/// The settings inline editing needs are read along, because a query of its own after the statement
+/// The settings needed to edit the result and to find its table are read along, because a query of its own after the statement
 /// would change what `FOUND_ROWS()` returns next.
 async fn prepare_read(
     client: &mut Conn,
     limit: u64,
     session: &mut Option<SessionSettings>,
 ) -> mysql_async::Result<Option<u64>> {
-    let settings: Option<(u64, String, String, Option<String>)> = client
+    // Row limit, database, time zone and the character sets of statements and results.
+    type Settings = (u64, Option<Vec<u8>>, String, String, Option<String>);
+    let settings: Option<Settings> = client
         .query_first(
-            "SELECT @@SESSION.sql_select_limit, @@SESSION.time_zone, \
+            "SELECT @@SESSION.sql_select_limit, DATABASE(), @@SESSION.time_zone, \
              @@SESSION.character_set_client, @@SESSION.character_set_results",
         )
         .await?;
-    let previous = settings.map(|(previous, time_zone, client_charset, result_charset)| {
-        *session = Some(SessionSettings {
-            time_zone,
-            client_charset,
-            result_charset,
-        });
-        previous
-    });
+    let previous = settings.map(
+        |(previous, database, time_zone, client_charset, result_charset)| {
+            *session = Some(SessionSettings {
+                // The name arrives in the character set of results, which may not be UTF-8.
+                database: database.and_then(|name| String::from_utf8(name).ok()),
+                time_zone,
+                client_charset,
+                result_charset,
+            });
+            previous
+        },
+    );
     if previous.is_some_and(|previous| previous <= limit) {
         return Ok(None);
     }

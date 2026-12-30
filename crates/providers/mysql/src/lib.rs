@@ -8,6 +8,7 @@
 //! - [`decode`] maps text protocol values to [`kestrel_core::CellValue`]s without panicking.
 //! - `edit` resolves editable results and applies inline cell edits.
 //! - [`metadata`] holds the catalog queries.
+//! - `object_info` maps catalog rows to the details of a table or view.
 //! - [`provider`] implements the connection and SQL capabilities.
 
 pub mod config;
@@ -15,6 +16,7 @@ pub mod conn;
 pub mod decode;
 mod edit;
 pub mod metadata;
+mod object_info;
 pub mod provider;
 
 pub use config::{MySqlConfig, build_config};

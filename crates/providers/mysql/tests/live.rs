@@ -281,6 +281,166 @@ async fn lists_databases_tables_and_columns() {
 
 #[tokio::test]
 #[ignore = "requires KESTREL_MYSQL_URL"]
+async fn describes_tables_with_keys_indexes_and_triggers() {
+    let Some(live) = connect().await else { return };
+    let current = match &live.run("SELECT DATABASE()").await.rows[0][0] {
+        CellValue::Text(name) => name.to_string(),
+        other => panic!("the URL must name a database, got {other:?}"),
+    };
+    let (parent, child, view) = (unique("parent"), unique("child"), unique("view"));
+    live.run(format!(
+        "CREATE TABLE {parent} (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (b, a)) ENGINE=InnoDB;
+         CREATE TABLE {child} (
+             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+             pa INT, pb INT, boss BIGINT UNSIGNED,
+             label VARCHAR(40) NOT NULL DEFAULT 'it''s', missing VARCHAR(40), none VARCHAR(40) NOT NULL,
+             word VARCHAR(40) DEFAULT 'NULL', amount DECIMAL(5,2) DEFAULT -1.50,
+             made TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, notes TEXT,
+             UNIQUE KEY by_label (label, amount), KEY by_notes (notes(10)), KEY by_parent (pb, pa),
+             CONSTRAINT {child}_p FOREIGN KEY (pb, pa) REFERENCES {parent} (b, a),
+             CONSTRAINT {child}_s FOREIGN KEY (boss) REFERENCES {child} (id)) ENGINE=InnoDB;
+         CREATE VIEW {view} AS SELECT id, label FROM {child};
+         CREATE TRIGGER {child}_t BEFORE INSERT ON {child} FOR EACH ROW SET NEW.pa = NEW.pa"
+    ))
+    .await;
+
+    let details = live.sql.describe_object(&child).await.expect("describe");
+    let qualified = live
+        .sql
+        .describe_object(&format!("`{current}`.`{child}`"))
+        .await
+        .expect("describe by qualified name");
+    assert_eq!(details, qualified);
+    assert_eq!((&details.schema, &details.name), (&current, &child));
+    assert_eq!(details.kind, "table");
+
+    let column = |name: &str| {
+        let found = details.columns.iter().find(|column| column.name == name);
+        found.unwrap_or_else(|| panic!("no column {name}"))
+    };
+    assert_eq!(details.columns.len(), 11);
+    assert!(column("id").is_pk && column("id").identity && !column("id").nullable);
+    assert!(details.columns.iter().filter(|column| column.is_pk).count() == 1);
+    assert!(column("id").sql_type.ends_with("unsigned"));
+    assert_eq!(column("label").default.as_deref(), Some("'it''s'"));
+    assert_eq!(column("missing").default, None);
+    assert_eq!(column("none").default, None);
+    assert_eq!(column("word").default.as_deref(), Some("'NULL'"));
+    assert_eq!(column("amount").default.as_deref(), Some("-1.50"));
+    let made = column("made").default.as_deref().expect("default");
+    assert!(
+        made.to_uppercase().starts_with("CURRENT_TIMESTAMP"),
+        "{made}"
+    );
+
+    let index = |name: &str| {
+        let found = details.indexes.iter().find(|index| index.name == name);
+        found.unwrap_or_else(|| panic!("no index {name}"))
+    };
+    assert!(details.indexes[0].primary);
+    assert_eq!(details.indexes[0].columns, ["id"]);
+    assert_eq!(index("by_label").columns, ["label", "amount"]);
+    assert!(index("by_label").unique && !index("by_label").primary);
+    assert_eq!(index("by_notes").columns, ["notes(10)"]);
+    assert!(!index("by_notes").unique);
+
+    assert_eq!(details.foreign_keys.len(), 2);
+    let to_parent = &details.foreign_keys[0];
+    assert_eq!(to_parent.columns, ["pb", "pa"]);
+    assert_eq!(to_parent.ref_columns, ["b", "a"]);
+    assert_eq!(
+        (&to_parent.ref_schema, &to_parent.ref_table),
+        (&current, &parent)
+    );
+    assert_eq!(details.foreign_keys[1].ref_table, child);
+    assert_eq!(details.referenced_by, details.foreign_keys[1..]);
+
+    assert_eq!(details.triggers.len(), 1);
+    assert_eq!(details.triggers[0].timing, "BEFORE");
+    assert_eq!(details.triggers[0].events, ["INSERT"]);
+
+    let referenced = live.sql.describe_object(&parent).await.expect("describe");
+    assert_eq!(referenced.indexes[0].columns, ["b", "a"]);
+    assert!(referenced.foreign_keys.is_empty() && referenced.triggers.is_empty());
+    assert_eq!(referenced.referenced_by, details.foreign_keys[..1]);
+
+    let described = live
+        .sql
+        .describe_object(&view)
+        .await
+        .expect("describe view");
+    assert_eq!(described.kind, "view");
+    assert_eq!(described.columns.len(), 2);
+    assert!(described.indexes.is_empty() && described.foreign_keys.is_empty());
+
+    for missing in [
+        unique("gone"),
+        format!("{}.t", unique("gone")),
+        "a.b.c".to_string(),
+    ] {
+        let err = live.sql.describe_object(&missing).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Query(text) if text.contains(&missing)),
+            "{err}"
+        );
+    }
+
+    live.run(format!(
+        "DROP VIEW {view}; DROP TABLE {child}; DROP TABLE {parent}"
+    ))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn describes_what_only_some_servers_have() {
+    let Some(live) = connect().await else { return };
+    let table = unique("keyless");
+    live.run(format!(
+        "CREATE TABLE {table} (code INT NOT NULL UNIQUE, n INT) ENGINE=InnoDB"
+    ))
+    .await;
+    // The catalog marks the unique key as primary here.
+    let details = live.sql.describe_object(&table).await.expect("describe");
+    assert!(details.columns.iter().all(|column| !column.is_pk));
+    assert!(details.indexes.iter().all(|index| !index.primary));
+
+    let version = match &live.run("SELECT VERSION()").await.rows[0][0] {
+        CellValue::Text(version) => version.to_string(),
+        other => panic!("unexpected version {other:?}"),
+    };
+    let numbers: Vec<u32> = version
+        .split(|ch: char| !ch.is_ascii_digit())
+        .map_while(|part| part.parse().ok())
+        .collect();
+    let is_mariadb = version.contains("MariaDB");
+    if is_mariadb && numbers >= vec![12, 0] {
+        live.run(format!(
+            "CREATE TRIGGER {table}_t AFTER UPDATE OR DELETE ON {table} FOR EACH ROW SET @x = 1"
+        ))
+        .await;
+        let details = live.sql.describe_object(&table).await.expect("describe");
+        assert_eq!(details.triggers[0].events, ["UPDATE", "DELETE"]);
+    }
+    if is_mariadb && numbers >= vec![10, 3] {
+        let sequence = unique("seq");
+        live.run(format!("CREATE SEQUENCE {sequence}")).await;
+        let details = live.sql.describe_object(&sequence).await.expect("describe");
+        assert_eq!(details.kind, "sequence");
+        live.run(format!("DROP SEQUENCE {sequence}")).await;
+    }
+    if !is_mariadb && numbers >= vec![8, 0, 13] {
+        live.run(format!("CREATE INDEX by_sum ON {table} ((n + 1), code)"))
+            .await;
+        let details = live.sql.describe_object(&table).await.expect("describe");
+        let index = details.indexes.iter().find(|index| index.name == "by_sum");
+        assert_eq!(index.expect("index").columns, ["(`n` + 1)", "code"]);
+    }
+    live.run(format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
 async fn starts_in_the_first_database_when_none_is_configured() {
     let Some(live) = connect_with(|profile| profile.database = None).await else {
         return;
@@ -986,6 +1146,10 @@ async fn results_that_edits_could_miss_are_refused() {
     ))
     .await;
     assert!(refusal(&live, select.clone()).await.contains("temporary"));
+    assert_eq!(
+        run_for_edit(&live, select.clone()).await.default_schema,
+        None
+    );
     live.run(format!("DROP TEMPORARY TABLE {table}")).await;
 
     // Read-only connections neither offer nor accept edits.
@@ -1031,11 +1195,53 @@ async fn tables_that_differ_in_case_keep_their_own_key() {
         let edits = batch(&result, &[(0, &[(other, Some("2"))])]);
         live.sql.apply_edits(edits).await.expect("apply edits");
     }
+    // Only one of them has an index and a trigger.
+    live.run(format!(
+        "CREATE INDEX by_code ON {lower} (code);
+         CREATE TRIGGER {lower}_t BEFORE INSERT ON {lower} FOR EACH ROW SET @x = 1"
+    ))
+    .await;
+    for (table, key, indexes, triggers) in [(&lower, "id", 2, 1), (&upper, "code", 1, 0)] {
+        let details = live.sql.describe_object(table).await.expect("describe");
+        let keys: Vec<_> = details
+            .columns
+            .iter()
+            .filter(|column| column.is_pk)
+            .collect();
+        assert_eq!(&details.name, table);
+        assert_eq!(details.columns.len(), 2, "{table}");
+        assert!(keys.len() == 1 && keys[0].name == key, "{table}");
+        assert_eq!(details.indexes.len(), indexes, "{table}");
+        assert_eq!(details.triggers.len(), triggers, "{table}");
+    }
+    let mixed = lower.replacen("twin", "Twin", 1);
+    assert!(live.sql.describe_object(&mixed).await.is_err());
+
     live.run(format!("ALTER TABLE {lower} DROP PRIMARY KEY"))
         .await;
     let reason = refusal(&live, format!("SELECT * FROM {lower}")).await;
     assert!(reason.contains("no primary key"), "{reason}");
     live.run(format!("DROP TABLE {lower}, {upper}")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn database_names_survive_any_result_character_set() {
+    let Some(live) = connect().await else { return };
+    let database = unique("café");
+    let create = QueryRequest::new(format!("CREATE DATABASE `{database}`"));
+    if live.sql.execute(create).await.is_err() {
+        eprintln!("skipping: the account may not create databases");
+        return;
+    }
+    live.run(format!("CREATE TABLE `{database}`.t (id INT)"))
+        .await;
+    live.run(format!("USE `{database}`")).await;
+    let schema = async || run_for_edit(&live, "SELECT * FROM t").await.default_schema;
+    assert_eq!(schema().await.as_deref(), Some(database.as_str()));
+    live.run("SET character_set_results = latin1").await;
+    assert_eq!(schema().await, None);
+    live.run(format!("DROP DATABASE `{database}`")).await;
 }
 
 #[tokio::test]
@@ -1059,12 +1265,75 @@ async fn edits_reach_the_table_that_was_read() {
         CellValue::Text(name) => name.to_string(),
         other => panic!("the URL must name a database, got {other:?}"),
     };
+    let sql = format!("SELECT * FROM `{database}`.{quoted}");
+    let here = run_for_edit(&live, sql.clone()).await.default_schema;
+    assert_eq!(here.as_deref(), Some(database.as_str()));
     live.run("USE information_schema").await;
-    let result = run_for_edit(&live, format!("SELECT * FROM `{database}`.{quoted}")).await;
+    let result = run_for_edit(&live, sql).await;
+    assert_eq!(result.default_schema.as_deref(), Some("information_schema"));
     let edits = batch(&result, &[(0, &[(1, Some("ğ")), (2, Some("2026-12-27"))])]);
     let outcome = live.sql.apply_edits(edits).await.expect("apply edits");
     assert_eq!(outcome.rows, vec![vec![text("ğ"), text("2026-12-27")]]);
 
     live.run(format!("USE `{database}`")).await;
     live.run(format!("DROP TABLE {quoted}")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn table_definitions_reveal_temporary_tables_and_keep_the_transaction() {
+    let Some(live) = connect().await else { return };
+    let table = unique("hidden");
+    live.run(format!("CREATE TABLE {table} (id INT) ENGINE=InnoDB"))
+        .await;
+    let definition = async || {
+        let request = QueryRequest::new(format!("SHOW CREATE TABLE {table}")).with_max_rows(1);
+        let result = live.sql.execute(request).await.expect("definition");
+        match &result.rows[0][1] {
+            CellValue::Text(text) => text.to_string(),
+            other => panic!("expected text, got {other:?}"),
+        }
+    };
+    assert!(definition().await.starts_with("CREATE TABLE"));
+
+    live.run("START TRANSACTION").await;
+    live.run(format!("INSERT INTO {table} VALUES (1)")).await;
+    assert!(definition().await.starts_with("CREATE TABLE"));
+    let count = format!("SELECT COUNT(*) FROM {table}");
+    assert_eq!(int(&live.run(count.clone()).await), 1);
+    live.run("ROLLBACK").await;
+    assert_eq!(int(&live.run(count).await), 0);
+
+    // `default-` could be a call of `DEFAULT()`, so nothing checks the table of the second query.
+    let checked = format!("SELECT * FROM {table}");
+    let unchecked = format!("SELECT * FROM {table} WHERE 'default-' <> ''");
+    assert!(
+        run_for_edit(&live, checked.clone())
+            .await
+            .default_schema
+            .is_some()
+    );
+    assert_eq!(run_for_edit(&live, unchecked).await.default_schema, None);
+    let request = QueryRequest::new(checked.clone()).with_read_only(true);
+    let read_only = live.sql.execute(request).await.expect("read-only query");
+    assert!(read_only.default_schema.is_some());
+    live.run("START TRANSACTION").await;
+    assert!(
+        run_for_edit(&live, checked.clone())
+            .await
+            .default_schema
+            .is_some()
+    );
+    live.run("ROLLBACK").await;
+
+    live.run(format!("CREATE TEMPORARY TABLE {table} (id INT)"))
+        .await;
+    assert_eq!(run_for_edit(&live, checked).await.default_schema, None);
+    assert!(definition().await.starts_with("CREATE TEMPORARY"));
+    live.run("START TRANSACTION").await;
+    assert!(definition().await.starts_with("CREATE TEMPORARY"));
+    live.run("ROLLBACK").await;
+
+    live.run(format!("DROP TEMPORARY TABLE {table}")).await;
+    live.run(format!("DROP TABLE {table}")).await;
 }

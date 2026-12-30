@@ -1399,6 +1399,7 @@ async fn execute_prepared(
                 rows_affected: Some(affected),
                 truncated: false,
                 editability: Editability::Unknown,
+                default_schema: None,
             },
             provenance: Some(provenance),
             in_transaction: in_user_transaction,
@@ -1435,6 +1436,7 @@ async fn execute_prepared(
             rows_affected: None,
             truncated,
             editability: Editability::Unknown,
+            default_schema: None,
         },
         provenance: Some(provenance),
         in_transaction: in_user_transaction,
@@ -1776,6 +1778,7 @@ fn rows_to_result(columns: &[ColumnMeta], mut rows: Vec<Row>, max_rows: usize) -
         rows_affected: None,
         truncated,
         editability: Editability::Unknown,
+        default_schema: None,
     }
 }
 
@@ -1852,6 +1855,7 @@ fn simple_messages_to_result(messages: Vec<SimpleQueryMessage>, max_rows: usize)
         rows_affected,
         truncated,
         editability: Editability::Unknown,
+        default_schema: None,
     }
 }
 

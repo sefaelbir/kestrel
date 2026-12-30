@@ -1277,6 +1277,7 @@ async fn collect_first_result_set(
         rows_affected: None,
         truncated,
         editability: Editability::Unknown,
+        default_schema: None,
     }))
 }
 

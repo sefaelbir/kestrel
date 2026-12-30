@@ -105,8 +105,10 @@ impl CatalogColumn {
     }
 }
 
-/// Session settings that decide how the console shows values.
+/// Session settings that decide how the console shows values and finds tables.
 pub(crate) struct SessionSettings {
+    /// Database of names without one; `USE` changes it.
+    pub database: Option<String>,
     pub time_zone: String,
     /// Character set the server expects statements in.
     pub client_charset: String,
@@ -115,6 +117,12 @@ pub(crate) struct SessionSettings {
 }
 
 impl SessionSettings {
+    /// The current database, unless the character sets could garble names and values.
+    pub(crate) fn known_database(&self) -> Option<String> {
+        self.ensure_utf8mb4().ok()?;
+        self.database.clone()
+    }
+
     /// Any other character set replaces or garbles text, so a key could match another row and a
     /// name another table.
     pub(crate) fn ensure_utf8mb4(&self) -> Result<(), String> {
@@ -589,6 +597,7 @@ mod tests {
             .collect();
         let source = source_table("SELECT * FROM users", &columns)?;
         let session = SessionSettings {
+            database: None,
             time_zone: time_zone.to_string(),
             client_charset: "utf8mb4".to_string(),
             result_charset: Some("utf8mb4".to_string()),

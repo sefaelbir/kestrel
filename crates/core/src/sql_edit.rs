@@ -931,7 +931,10 @@ pub fn key_predicate(
                             literal
                         }
                     }
-                    Dialect::MySql => mysql_literal(text),
+                    Dialect::MySql => match exact_mysql_number(sql_type, text) {
+                        Some(number) => number.to_string(),
+                        None => mysql_literal(text),
+                    },
                 }
             }
             CellValue::Null => return Err("NULL key values are not supported".to_string()),
@@ -1361,6 +1364,18 @@ pub fn mysql_bare_literal(class: ValueClass, text: &str) -> Option<&str> {
         .then_some("0"),
         _ => None,
     }
+}
+
+/// Returns `text` when it is the value of an integer or decimal column.
+fn exact_mysql_number<'a>(sql_type: &str, text: &'a str) -> Option<&'a str> {
+    let name = sql_type.split(['(', ' ']).next()?.to_ascii_lowercase();
+    let is_exact = matches!(
+        name.as_str(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal"
+    );
+    is_exact
+        .then(|| mysql_bare_literal(ValueClass::Decimal, text))
+        .flatten()
 }
 
 fn tsql_literal(value: &str) -> String {
@@ -2381,6 +2396,24 @@ mod tests {
             key_predicate(&[("code", "[nvarchar](20)", &value)], Dialect::TSql).unwrap(),
             "[code] = CONVERT([nvarchar](20), N'ABC')"
         );
+    }
+
+    #[test]
+    fn key_predicate_keeps_large_mysql_numbers_exact() {
+        let predicate = |sql_type: &str, text: &str| {
+            key_predicate(&[("id", sql_type, &CellValue::text(text))], Dialect::MySql).unwrap()
+        };
+        assert_eq!(
+            predicate("decimal(20,0)", "9007199254740993"),
+            "`id` = 9007199254740993"
+        );
+        assert_eq!(
+            predicate("BIGINT UNSIGNED", "18446744073709551615"),
+            "`id` = 18446744073709551615"
+        );
+        assert_eq!(predicate("decimal(5,2)", "-1.50"), "`id` = -1.50");
+        assert_eq!(predicate("varchar(20)", "007"), "`id` = '007'");
+        assert_eq!(predicate("int", "1 OR 1=1"), "`id` = '1 OR 1=1'");
     }
 
     #[test]

@@ -484,8 +484,7 @@ pub(crate) fn quote_object_parts(schema: &str, name: &str, dialect: Dialect) -> 
         Dialect::TSql => quote_tsql_ident(part),
         Dialect::MySql => quote_mysql_ident(part),
     };
-    let schema = schema.trim();
-    if schema.is_empty() {
+    if schema.trim().is_empty() {
         quote(name)
     } else {
         format!("{}.{}", quote(schema), quote(name))
@@ -505,17 +504,54 @@ fn view_fk_target_key(view: &ResultView, dialect: Dialect) -> Option<(Option<Str
             quote_object_parts(&target.schema, &target.table, dialect),
         )),
         _ => {
-            let source = view.source.as_ref()?;
-            if !source.plain_projection || source.table.database.is_some() {
-                return None;
-            }
-            let schema = source.table.schema.as_deref().unwrap_or("");
-            Some((
-                database,
-                quote_object_parts(schema, &source.table.table, dialect),
-            ))
+            let default_schema = view.result.default_schema.as_deref();
+            let name = fk_source_name(view.source.as_ref()?, default_schema, dialect)?;
+            Some((database, name))
         }
     }
+}
+
+/// Quoted name of the table a result that cannot be edited was read from.
+fn fk_source_name(
+    source: &SingleTableQuery,
+    default_schema: Option<&str>,
+    dialect: Dialect,
+) -> Option<String> {
+    if !source.plain_projection || source.table.database.is_some() {
+        return None;
+    }
+    // A MySQL console may have changed its database, or read a table only it can see.
+    if dialect == Dialect::MySql && default_schema.is_none() {
+        return None;
+    }
+    let schema = source.table.schema.as_deref().or(default_schema);
+    Some(quote_object_parts(
+        schema.unwrap_or(""),
+        &source.table.table,
+        dialect,
+    ))
+}
+
+/// Fails unless `definition`, the result of `SHOW CREATE TABLE`, describes a regular table.
+///
+/// A MySQL temporary table hides the regular one with the same name, and no other name reaches it.
+fn ensure_regular_table(definition: &TabularResult, name: &str) -> CoreResult<()> {
+    let text = match definition.rows.first().and_then(|row| row.get(1)) {
+        Some(CellValue::Text(text)) => text.as_bytes(),
+        Some(CellValue::Bytes(bytes)) => &bytes[..],
+        _ => &[],
+    };
+    if text.starts_with(b"CREATE TABLE") {
+        return Ok(());
+    }
+    let reason = if text.starts_with(b"CREATE TEMPORARY") {
+        format!("a temporary table hides {name} in this console")
+    } else {
+        format!("the definition of {name} is unavailable")
+    };
+    Err(CoreError::Query(format!(
+        "Cannot open the referenced row: {reason}"
+    )))
 }
 
 /// Builds foreign key links for `view` from a described table.
@@ -2271,7 +2307,7 @@ impl SqlPanel {
         if filter == applied {
             return;
         }
-        self.navigate_result(tab_id, base_sql, filter, false, window, cx);
+        self.navigate_result(tab_id, base_sql, filter, None, false, window, cx);
     }
 
     fn clear_result_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2289,11 +2325,15 @@ impl SqlPanel {
 
     /// Executes `base_sql` (optionally filtered) against the tab's original database and installs
     /// the result as a new history entry on `tab_id`.
+    ///
+    /// `referenced` is the table a followed foreign key points to.
+    #[allow(clippy::too_many_arguments)]
     fn navigate_result(
         &mut self,
         tab_id: u64,
         base_sql: String,
         filter: String,
+        referenced: Option<TableRef>,
         discard_forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2331,6 +2371,7 @@ impl SqlPanel {
                     tab_id,
                     base_sql,
                     filter,
+                    referenced,
                     forward_pending,
                     window,
                     cx,
@@ -2371,6 +2412,23 @@ impl SqlPanel {
                 .with_read_only(self.read_only_session)
                 .with_resolve_edit_target(!self.is_read_only())
         };
+        // A read-only session cannot hold a temporary table.
+        let checked_table =
+            referenced.filter(|_| self.dialect() == Dialect::MySql && !self.is_read_only());
+        let check = checked_table.map(|table| {
+            let schema = table.schema.as_deref().unwrap_or("");
+            let name = quote_object_parts(schema, &table.name, Dialect::MySql);
+            let sql = format!("SHOW CREATE TABLE {name}");
+            let request = QueryRequest::new(sql.clone())
+                .with_max_rows(1)
+                .with_timeout(QUERY_TIMEOUT)
+                .with_cancel(token.clone());
+            let session = provider.clone();
+            let check = runtime::spawn_io(cx, async move {
+                ensure_regular_table(&session.execute(request).await?, &name)
+            });
+            (sql, check)
+        });
         let started = Instant::now();
         self.nav_generation = self.nav_generation.wrapping_add(1);
         let nav_generation = self.nav_generation;
@@ -2381,10 +2439,24 @@ impl SqlPanel {
         }
         self.start_timer(cx);
         let running_table = self.table.clone();
-        self.running_sql = Some((sql_to_run.clone(), database.clone()));
-        let query = runtime::spawn_io(cx, async move { provider.execute(request).await });
+        let first_sql = check.as_ref().map_or(&sql_to_run, |(sql, _)| sql).clone();
+        self.running_sql = Some((first_sql, database.clone()));
         let handle = cx.spawn_in(window, async move |this, cx| {
-            let outcome = query.await;
+            let checked = match check {
+                Some((sql, check)) => check.await.map_err(|err| (sql, err)),
+                None => Ok(()),
+            };
+            let (executed_sql, outcome) = match checked {
+                Ok(()) => {
+                    let query = this.update(cx, |this, cx| {
+                        this.running_sql = Some((sql_to_run.clone(), database.clone()));
+                        runtime::spawn_io(cx, async move { provider.execute(request).await })
+                    });
+                    let Ok(query) = query else { return };
+                    (sql_to_run, query.await)
+                }
+                Err((sql, err)) => (sql, Err(err)),
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.nav_generation != nav_generation {
                     return;
@@ -2394,7 +2466,15 @@ impl SqlPanel {
                 this.running_sql = None;
                 running_table.set_query_running(false, cx);
                 this.finish_navigation(
-                    tab_id, base_sql, filter, sql_to_run, database, outcome, started, window, cx,
+                    tab_id,
+                    base_sql,
+                    filter,
+                    executed_sql,
+                    database,
+                    outcome,
+                    started,
+                    window,
+                    cx,
                 );
                 cx.notify();
             });
@@ -2409,6 +2489,7 @@ impl SqlPanel {
         tab_id: u64,
         base_sql: String,
         filter: String,
+        referenced: Option<TableRef>,
         pending: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2418,6 +2499,7 @@ impl SqlPanel {
             let panel = panel.clone();
             let base_sql = base_sql.clone();
             let filter = filter.clone();
+            let referenced = referenced.clone();
             dialog
                 .title(format!("Discard {pending} unsaved edits?"))
                 .w(px(460.))
@@ -2436,9 +2518,10 @@ impl SqlPanel {
                                 .on_click(move |_, window, cx| {
                                     let base_sql = base_sql.clone();
                                     let filter = filter.clone();
+                                    let referenced = referenced.clone();
                                     let _ = panel.update(cx, |this, cx| {
                                         this.navigate_result(
-                                            tab_id, base_sql, filter, true, window, cx,
+                                            tab_id, base_sql, filter, referenced, true, window, cx,
                                         );
                                     });
                                     window.close_dialog(cx);
@@ -2785,7 +2868,8 @@ impl SqlPanel {
         let base_sql = select_preview_dialect(&link.ref_table, PREVIEW_ROWS, dialect);
         match action {
             FkAction::GoTo => {
-                self.navigate_result(tab_id, base_sql, predicate, false, window, cx);
+                let referenced = Some(link.ref_table);
+                self.navigate_result(tab_id, base_sql, predicate, referenced, false, window, cx);
             }
             FkAction::Preview => {
                 let sql = match compose_filter(&base_sql, &predicate, dialect) {
@@ -6703,7 +6787,8 @@ mod tests {
 
     use super::{
         ExportFormat, FkAction, OutputLogStatus, ProfilesModel, QueryExecutionMode, ResultTab,
-        RunStatus, SqlPanel, SqlPanelEvent, format_page_size, write_export,
+        RunStatus, SqlPanel, SqlPanelEvent, fk_source_name, format_page_size,
+        parse_single_table_query, write_export,
     };
     use crate::connections::{CatalogScope, ConnectionManager, ConnectionStatus, TableKey};
     use crate::panels::object_info_view::ObjectInfoState;
@@ -7497,8 +7582,12 @@ mod tests {
             kind: ServiceKind::Postgres,
         }));
         providers.register(Arc::new(LayoutFactory {
-            executed,
+            executed: executed.clone(),
             kind: ServiceKind::Mssql,
+        }));
+        providers.register(Arc::new(LayoutFactory {
+            executed,
+            kind: ServiceKind::MySql,
         }));
         let ai = Arc::new(TestAiAssistant::new());
 
@@ -12236,6 +12325,7 @@ mod tests {
             rows_affected: Some(affected),
             truncated: false,
             editability: kestrel_core::Editability::Unknown,
+            default_schema: None,
         };
 
         vcx.update(|window, cx| {
@@ -12762,6 +12852,34 @@ mod tests {
                 Some("score_rp")
             );
         });
+    }
+
+    #[test]
+    fn fk_lookup_follows_the_database_the_console_uses() {
+        let name = |sql: &str, schema: Option<&str>, dialect: Dialect| {
+            let source = parse_single_table_query(sql, dialect).expect("single table");
+            fk_source_name(&source, schema, dialect)
+        };
+        let orders = "SELECT * FROM orders";
+        assert_eq!(
+            name(orders, Some("b"), Dialect::MySql).as_deref(),
+            Some("`b`.`orders`")
+        );
+        assert_eq!(
+            name(orders, Some(" b"), Dialect::MySql).as_deref(),
+            Some("` b`.`orders`"),
+            "a database name may start with a space"
+        );
+        assert_eq!(name(orders, None, Dialect::MySql), None);
+        assert_eq!(
+            name("SELECT * FROM a.orders", Some("b"), Dialect::MySql).as_deref(),
+            Some("`a`.`orders`")
+        );
+        assert_eq!(name("SELECT * FROM a.orders", None, Dialect::MySql), None);
+        assert_eq!(
+            name(orders, None, Dialect::Postgres).as_deref(),
+            Some("\"orders\"")
+        );
     }
 
     fn fk_order_result() -> TabularResult {
@@ -13615,6 +13733,199 @@ mod tests {
             tab_session,
             "FK navigation must run on the tab's session"
         );
+    }
+
+    const MYSQL_TABLE_CHECK: &str = "SHOW CREATE TABLE `dbo`.`ORG`";
+
+    /// Opens a MySQL console that shows a result with a foreign key to `dbo.ORG`.
+    fn mysql_fk_panel(
+        cx: &mut TestAppContext,
+        executed: Arc<Executed>,
+        read_only: bool,
+    ) -> (Entity<SqlPanel>, &mut VisualTestContext) {
+        let mut result = fk_order_result();
+        result.default_schema = Some("dbo".to_string());
+        executed.set_query_result(result);
+        let mut profile = layout_profile_for(ServiceKind::MySql);
+        profile.read_only = read_only;
+        let (panel, vcx) = ready_panel_with_profile(cx, profile, executed.clone());
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.run_sql("SELECT * FROM `dbo`.`OBOP_ORDER`".to_string(), window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.running.is_none() && panel.table.fk_links(cx).len() == 1
+            })
+        });
+        executed.set_query_result(editable_result());
+        (panel, vcx)
+    }
+
+    fn go_to_reference(panel: &Entity<SqlPanel>, vcx: &mut VisualTestContext) {
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let tab_id = panel.active_result_tab_id.expect("active tab");
+                panel.handle_fk_action(tab_id, FkAction::GoTo, 0, 0, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    fn wait_until_idle(panel: &Entity<SqlPanel>, vcx: &mut VisualTestContext) {
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, _| panel.running.is_none())
+        });
+    }
+
+    fn table_definition(definition: CellValue) -> TabularResult {
+        TabularResult::new(
+            vec![ColumnMeta::new("Table"), ColumnMeta::new("Create Table")],
+            vec![vec![CellValue::text("ORG"), definition]],
+        )
+    }
+
+    #[gpui_kit::test]
+    fn mysql_fk_navigation_checks_the_table_in_the_tab_session(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let definition = CellValue::text("CREATE TABLE `ORG` (`ID` int)");
+        executed.set_query_result_for_sql(MYSQL_TABLE_CHECK, table_definition(definition));
+        let (panel, vcx) = mysql_fk_panel(cx, executed.clone(), false);
+
+        go_to_reference(&panel, vcx);
+        wait_until_idle(&panel, vcx);
+
+        let statements = executed.statements();
+        assert_eq!(statements.len(), 3);
+        assert_eq!(statements[1].sql, MYSQL_TABLE_CHECK);
+        assert_eq!(statements[1].max_rows, Some(1));
+        assert!(!statements[1].resolve_edit_target);
+        assert!(statements[2].sql.contains("FROM `dbo`.`ORG`"));
+        assert_eq!(statements[1].session_id, statements[0].session_id);
+        assert_eq!(statements[2].session_id, statements[0].session_id);
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.result_tabs[0].title, "dbo.ORG");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mysql_fk_navigation_stops_unless_the_regular_table_is_visible(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = mysql_fk_panel(cx, executed.clone(), false);
+        let temporary = "CREATE TEMPORARY TABLE `ORG` (`ID` int)";
+        let answers = [
+            (CellValue::text(temporary), "a temporary table hides"),
+            (
+                CellValue::Bytes(temporary.as_bytes().into()),
+                "a temporary table hides",
+            ),
+            (CellValue::Null, "is unavailable"),
+        ];
+        let expect_refusal = |vcx: &mut VisualTestContext, reason: &str| {
+            let before = executed.statements().len();
+            go_to_reference(&panel, vcx);
+            wait_until_idle(&panel, vcx);
+            let statements = executed.statements();
+            assert_eq!(statements.len(), before + 1, "the row must not be read");
+            assert_eq!(statements[before].sql, MYSQL_TABLE_CHECK);
+            panel.read_with(vcx, |panel, _| {
+                assert!(
+                    matches!(&panel.status, RunStatus::Error(err) if err.contains(reason)),
+                    "unexpected status for '{reason}'"
+                );
+                let entry = panel.output_log.last().expect("log entry");
+                assert_eq!(entry.sql, MYSQL_TABLE_CHECK);
+                assert!(matches!(entry.status, OutputLogStatus::Error(_)));
+                assert_eq!(panel.result_tabs[0].title, "dbo.OBOP_ORDER");
+                assert!(panel.result_tabs[0].back.is_empty());
+            });
+        };
+        for (definition, reason) in answers {
+            executed.set_query_result_for_sql(MYSQL_TABLE_CHECK, table_definition(definition));
+            expect_refusal(vcx, reason);
+        }
+        executed.set_query_error_for_sql(MYSQL_TABLE_CHECK, "SHOW command denied");
+        expect_refusal(vcx, "SHOW command denied");
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_the_mysql_table_check_stops_fk_navigation(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = mysql_fk_panel(cx, executed.clone(), false);
+        executed.set_wait_for_cancel(true);
+
+        go_to_reference(&panel, vcx);
+        settle(vcx, |_| executed.statements().len() == 2);
+        let check = executed.statements()[1].clone();
+        assert_eq!(check.sql, MYSQL_TABLE_CHECK);
+        panel.update(vcx, |panel, cx| panel.cancel_query(cx));
+        assert!(check.cancel.expect("token").is_cancelled());
+        wait_until_idle(&panel, vcx);
+        vcx.run_until_parked();
+
+        assert_eq!(executed.statements().len(), 2);
+        panel.read_with(vcx, |panel, _| {
+            let entry = panel.output_log.last().expect("log entry");
+            assert_eq!(entry.sql, MYSQL_TABLE_CHECK);
+            assert!(matches!(entry.status, OutputLogStatus::Cancelled));
+            assert!(matches!(panel.status, RunStatus::Cancelled));
+            assert_eq!(panel.result_tabs[0].title, "dbo.OBOP_ORDER");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn read_only_mysql_fk_navigation_needs_no_table_check(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = mysql_fk_panel(cx, executed.clone(), true);
+
+        go_to_reference(&panel, vcx);
+        wait_until_idle(&panel, vcx);
+
+        let statements = executed.statements();
+        assert_eq!(statements.len(), 2);
+        assert!(statements[1].sql.contains("FROM `dbo`.`ORG`"));
+    }
+
+    #[gpui_kit::test]
+    fn refused_mysql_fk_navigation_keeps_pending_forward_edits(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let regular = CellValue::text("CREATE TABLE `ORG` (`ID` int)");
+        executed.set_query_result_for_sql(MYSQL_TABLE_CHECK, table_definition(regular));
+        let (panel, vcx) = mysql_fk_panel(cx, executed.clone(), false);
+        go_to_reference(&panel, vcx);
+        wait_until_idle(&panel, vcx);
+        select_grid_cell(&panel, vcx, 0, 2);
+        panel.update(vcx, |panel, cx| {
+            panel
+                .table
+                .set_selected_cell_null(cx)
+                .expect("name column is nullable");
+        });
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.go_back(window, cx));
+        });
+        vcx.run_until_parked();
+
+        let temporary = CellValue::text("CREATE TEMPORARY TABLE `ORG` (`ID` int)");
+        executed.set_query_result_for_sql(MYSQL_TABLE_CHECK, table_definition(temporary));
+        let before = executed.statements().len();
+        go_to_reference(&panel, vcx);
+        assert_eq!(executed.statements().len(), before, "the dialog must ask");
+        vcx.update(|window, cx| window.render_frame(cx));
+        click_id(vcx, "sql-discard-forward-edits");
+        settle(vcx, |_| executed.statements().len() == before + 1);
+        wait_until_idle(&panel, vcx);
+
+        assert_eq!(executed.statements().len(), before + 1);
+        panel.read_with(vcx, |panel, cx| {
+            let tab = &panel.result_tabs[0];
+            assert!(matches!(panel.status, RunStatus::Error(_)));
+            assert_eq!(tab.title, "dbo.OBOP_ORDER");
+            assert!(tab.back.is_empty());
+            assert_eq!(tab.forward.len(), 1);
+            assert_eq!(tab.forward[0].table.pending_edit_count(cx), 1);
+        });
     }
 
     #[gpui_kit::test]
